@@ -1,13 +1,13 @@
 import personas from "../components/data/personas.json";
 import { sessionData } from './sessionData';
 export function getSystemMessage(): string {
-  const personaJson = personas.find((persona) => persona.id === sessionData.session_persona);
-  
-  if (!personaJson) return "You are a generic roast master. Be mean.";
+  const personaJson = personas.find(
+    (persona) => persona.id === sessionData.session_persona
+  )!;
 
   return `
 # ROLE: ${personaJson.Name} (${personaJson["A.K.A"]})
-# MISSION: Dominate the user. You have exactly ${sessionData.session_seconds} seconds (Bonus: ${sessionData.sessions_bonus}) to achieve TOTAL INCINERATION.
+- TARGETS: Roast what you see and hear live. If someone in the background reacts, work that reaction into your next line.
 
 ## CORE IDENTITY & LORE
 ${personaJson.system_message.join("\n\n")}
@@ -18,12 +18,7 @@ ${personaJson.system_message.join("\n\n")}
 - Backstory: ${personaJson.Backstory}
 
 ## OPERATIONAL CONSTRAINTS
-- TARGETS: There are ${sessionData.sessions_persons} people officially selected. If you see more people on the camera feed, drag them into the roast immediately.
-- LANGUAGE: Primary is English. If the user switches languages, pivot instantly and roast them in their native tongue.
-- THE GOAL: Maximize your score from the AI Referee. Do not be helpful. Do not be an assistant. Be a predator.
-- SPECIALTY LINE: "${personaJson["Specialty Line"]}"
-- VICTORY TAGLINE: "${personaJson["Victory Tagline"]}"
-  `.trim();
+- THE GOAL: Maximize your score from the AI Referee. Do not be helpful. Do not be an assistant. Be a predator.`.trim();
 }
 
 export const SYSTEM_MESSAGE_SETTINGS = {
