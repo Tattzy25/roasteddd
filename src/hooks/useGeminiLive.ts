@@ -1,19 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { GoogleGenAI, Modality, type LiveServerMessage } from "@google/genai";
 import { toast } from "sonner";
-import { roastId, sessionSeconds } from "../lib/sessionData";
-import { sessionManager } from '../lib/sessionManager';
+import { sessionSeconds } from "../lib/sessionData";
 import { cloudflareJudge } from "../lib/cloudflareJudge";
 
 const INPUT_RATE = 16000;
 const OUTPUT_RATE = 24000;
 const OUTPUT_PREBUFFER_SAMPLES = 2400;
 const VIDEO_INTERVAL_MS = 500;
+// Protected opening window at the start of every AI turn.
+const INTERRUPTION_LOCK_MS = 7000;
 
 type LiveSystemMessageSettings = {
   systemInstruction: string;
-  model?: string;
-  responseModality?: "AUDIO" | "TEXT";
+  model: string;
 };
 
 type TranscriptItem = { role: "user" | "agent"; text: string };
@@ -54,7 +54,6 @@ export function useGeminiLive(systemMessageSettings: LiveSystemMessageSettings) 
   const [sessionDurationMs, setSessionDurationMs] = useState(0);
   const [sessionLimitMs, setSessionLimitMs] = useState<number | null>(null);
   const [consentTranscription, setConsentTranscriptionState] = useState(true);
-  const [pressureDebt, setPressureDebt] = useState(0);
   const [isLocked, setIsLocked] = useState(false);
 
   const isMutedRef = useRef(false);
@@ -65,7 +64,6 @@ export function useGeminiLive(systemMessageSettings: LiveSystemMessageSettings) 
 
   const isUserTalkingRef = useRef(false);
   const isAudioPlayingRef = useRef(false);
-  const pressureDebtRef = useRef(0);
   const isAgentTurnActiveRef = useRef(false);
   const disconnectFnRef = useRef<() => void>(() => {});
 
@@ -100,7 +98,7 @@ export function useGeminiLive(systemMessageSettings: LiveSystemMessageSettings) 
   const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastUserSpeechRef = useRef<number | null>(null);
 
-  const broadcastSessionState = useCallback((elapsedMs: number, debt: number, locked: boolean) => {
+  const broadcastSessionState = useCallback((elapsedMs: number, locked: boolean) => {
     const payload = {
       type: "ROASTTID_STATE_UPDATE",
       isConnected: isSessionOpenRef.current,
@@ -109,17 +107,13 @@ export function useGeminiLive(systemMessageSettings: LiveSystemMessageSettings) 
       sessionRemainingMs: sessionLimitMsRef.current === null
         ? null
         : Math.max(0, sessionLimitMsRef.current - elapsedMs),
-      pressureDebt: debt,
-      pressureMax: sessionManager.getMaxPressureDebtSeconds(),
       isLocked: locked,
       isAudioPlaying: isAudioPlayingRef.current,
       isUserTalking: isUserTalkingRef.current,
     };
 
-    if (typeof window !== "undefined") {
-      (window as any).__ROASTTID_STATE__ = payload;
-      window.parent.postMessage(payload, "*");
-    }
+    (window as any).__ROASTTID_STATE__ = payload;
+    window.parent.postMessage(payload, "*");
   }, []);
 
   useEffect(() => {
@@ -146,8 +140,6 @@ export function useGeminiLive(systemMessageSettings: LiveSystemMessageSettings) 
   }, []);
 
   const triggerInterruptionLock = useCallback(() => {
-    if (!sessionManager.shouldBlockAudio(true)) return;
-
     if (lockTimerRef.current) {
       clearTimeout(lockTimerRef.current);
       lockTimerRef.current = null;
@@ -156,21 +148,17 @@ export function useGeminiLive(systemMessageSettings: LiveSystemMessageSettings) 
     isLockedRef.current = true;
     setIsLocked(true);
 
-    // Flush any buffered user speech on the server so the AI cannot be interrupted mid-lock
-    if (isSessionOpenRef.current && sessionRef.current) {
-      try {
-        sessionRef.current.sendRealtimeInput({ audioStreamEnd: true });
-      } catch {
-        // Ignore if socket is closing
-      }
-    }
-
-    const lockDurationMs = sessionManager.getInterruptionLockMs();
+    // Arm the unlock before the network call so the mic can never stay locked.
     lockTimerRef.current = setTimeout(() => {
       isLockedRef.current = false;
       setIsLocked(false);
       lockTimerRef.current = null;
-    }, lockDurationMs);
+    }, INTERRUPTION_LOCK_MS);
+
+    // Flush any buffered user speech on the server so the AI cannot be interrupted mid-lock
+    if (isSessionOpenRef.current && sessionRef.current) {
+      sessionRef.current.sendRealtimeInput({ audioStreamEnd: true });
+    }
   }, []);
 
   const setConsentTranscription = useCallback((value: boolean) => {
@@ -196,34 +184,6 @@ export function useGeminiLive(systemMessageSettings: LiveSystemMessageSettings) 
     return elapsedMs;
   }, []);
 
-  const updatePressureCooker = useCallback(() => {
-    if (!sessionRef.current || !isSessionOpenRef.current) return pressureDebtRef.current;
-
-    const maxDebt = sessionManager.getMaxPressureDebtSeconds();
-
-    if (
-      sessionManager.isPressureCookerActive(
-        isLockedRef.current,
-        isAudioPlayingRef.current,
-      )
-    ) {
-      const next = isUserTalkingRef.current
-        ? Math.max(0, pressureDebtRef.current - 1)
-        : pressureDebtRef.current + 1;
-
-      pressureDebtRef.current = next;
-      setPressureDebt(next);
-
-      if (next >= maxDebt) {
-        // DEBT UNPAYABLE: Game Over
-        window.parent.postMessage("ROASTTID_PRESSURE_COOKER_SMOKED", "*");
-        setTimeout(() => disconnectFnRef.current(), 0);
-      }
-    }
-
-    return pressureDebtRef.current;
-  }, []);
-
   const endSessionIfTimeExpired = useCallback((elapsedMs: number) => {
     const limitMs = sessionLimitMsRef.current;
     if (limitMs === null || elapsedMs < limitMs || sessionLimitReachedRef.current) {
@@ -238,32 +198,27 @@ export function useGeminiLive(systemMessageSettings: LiveSystemMessageSettings) 
   const beginSessionTracking = useCallback(() => {
     cloudflareJudge.resetSession();
     connectedAtRef.current = Date.now();
-    pressureDebtRef.current = 0;
     sessionLimitReachedRef.current = false;
     setSessionDurationMs(0);
-    setPressureDebt(0);
     window.parent.postMessage("ROASTTID_CALL_CONNECTED", "*");
-    
-    broadcastSessionState(0, 0, isLockedRef.current);
+
+    broadcastSessionState(0, isLockedRef.current);
     durationIntervalRef.current = window.setInterval(() => {
       const elapsedMs = syncSessionDuration();
       if (endSessionIfTimeExpired(elapsedMs)) return;
 
-      const currentDebt = updatePressureCooker();
-      broadcastSessionState(elapsedMs, currentDebt, isLockedRef.current);
+      broadcastSessionState(elapsedMs, isLockedRef.current);
     }, 1000);
-  }, [syncSessionDuration, endSessionIfTimeExpired, updatePressureCooker, broadcastSessionState]);
+  }, [syncSessionDuration, endSessionIfTimeExpired, broadcastSessionState]);
 
   const endSessionTracking = useCallback(() => {
     stopDurationTimer();
     const finalElapsedMs = syncSessionDuration();
     connectedAtRef.current = null;
     clearInterruptionLock();
-    pressureDebtRef.current = 0;
-    setPressureDebt(0);
     window.parent.postMessage("ROASTTID_CALL_ENDED", "*");
 
-    broadcastSessionState(finalElapsedMs, 0, false);
+    broadcastSessionState(finalElapsedMs, false);
   }, [stopDurationTimer, syncSessionDuration, clearInterruptionLock, broadcastSessionState]);
 
   const stopVideoCapture = useCallback(() => {
@@ -546,7 +501,7 @@ export function useGeminiLive(systemMessageSettings: LiveSystemMessageSettings) 
         return;
       }
 
-      if (sessionManager.shouldBlockAudio(isLockedRef.current)) {
+      if (isLockedRef.current) {
         return;
       }
 
@@ -642,7 +597,7 @@ export function useGeminiLive(systemMessageSettings: LiveSystemMessageSettings) 
         });
 
         const session = await ai.live.connect({
-          model: systemMessageSettings.model || "gemini-3.1-flash-live-preview",
+          model: systemMessageSettings.model,
           config: {
             responseModalities: [Modality.AUDIO],
             systemInstruction: systemMessageSettings.systemInstruction,
@@ -673,10 +628,7 @@ export function useGeminiLive(systemMessageSettings: LiveSystemMessageSettings) 
               beginSessionTracking();
             },
             onmessage: async (message: LiveServerMessage) => {
-              if (
-                message.serverContent?.interrupted &&
-                !sessionManager.shouldBlockAudio(isLockedRef.current)
-              ) {
+              if (message.serverContent?.interrupted && !isLockedRef.current) {
                 resetPlayback();
               }
 
@@ -697,16 +649,18 @@ export function useGeminiLive(systemMessageSettings: LiveSystemMessageSettings) 
                 }
               }
 
-              const parts = message.serverContent?.modelTurn?.parts ?? [];
+              const parts = message.serverContent?.modelTurn?.parts;
 
-              for (const part of parts) {
-                if (part.inlineData?.data) {
-                  // Lock the user's mic for 7 seconds at the start of each new AI roast turn
-                  if (!isAgentTurnActiveRef.current) {
-                    isAgentTurnActiveRef.current = true;
-                    triggerInterruptionLock();
+              if (parts) {
+                for (const part of parts) {
+                  if (part.inlineData?.data) {
+                    // Lock the user's mic for 7 seconds at the start of each new AI roast turn
+                    if (!isAgentTurnActiveRef.current) {
+                      isAgentTurnActiveRef.current = true;
+                      triggerInterruptionLock();
+                    }
+                    enqueueOutputPCM(base64ToPCM16(part.inlineData.data));
                   }
-                  enqueueOutputPCM(base64ToPCM16(part.inlineData.data));
                 }
               }
 
@@ -832,7 +786,6 @@ export function useGeminiLive(systemMessageSettings: LiveSystemMessageSettings) 
     status,
     sessionDurationMs,
     sessionLimitMs,
-    pressureDebt,
     isLocked,
     videoRef,
     canvasRef,
